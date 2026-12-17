@@ -51,14 +51,13 @@ def _solve(n, givens, ineqs, cap=1):
     peers, units, cell_units = st
     m = n * n
     nunits = 2 * n
+    full = (1 << (n + 1)) - 2
 
     gt = [[] for _ in range(m)]
     lt = [[] for _ in range(m)]
     for a, b in ineqs:
         gt[a].append(b)
         lt[b].append(a)
-    deg = [len(peers[c]) + len(gt[c]) + len(lt[c]) for c in range(m)]
-
     # Static bounds: longest inequality chain below / above each cell,
     # via a topological order of the inequality DAG.
     indeg = [len(lt[c]) for c in range(m)]
@@ -148,40 +147,61 @@ def _solve(n, givens, ineqs, cap=1):
                         inq[a] = 1
         return changed
 
-    def unit_prop(dm, dirty, units=units, POP=POP, BITS=BITS):
-        # Returns (ok, changed_cells). Only dirty units are scanned.
+    def scan_unit(dm, unit, POP=POP, BITS=BITS):
+        # One row/column: hidden singles/pairs/triples, naked pairs/triples.
+        # Returns (ok, changed_cells).
         changed = []
-        for ui in dirty:
-            unit = units[ui]
-            cnt = [0] * (n + 1)
-            pos = [0] * (n + 1)
-            last = [-1] * (n + 1)
-            for idx in range(n):
-                c = unit[idx]
-                bit_i = 1 << idx
-                for v in BITS[dm[c]]:
-                    cnt[v] += 1
-                    pos[v] |= bit_i
-                    last[v] = c
-            for v in range(1, n + 1):
-                cv = cnt[v]
-                if cv == 0:
+        once = 0
+        twice = 0
+        thrice = 0
+        four = 0
+        for c in unit:
+            d = dm[c]
+            four |= thrice & d
+            thrice |= twice & d
+            twice |= once & d
+            once |= d
+        if once != full:
+            return False, changed
+        count1 = once & ~twice
+        count2 = twice & ~thrice
+        count3 = thrice & ~four
+        if count1:
+            for v in BITS[count1]:
+                bit = 1 << v
+                for c in unit:
+                    if dm[c] & bit:
+                        if dm[c] != bit:
+                            dm[c] = bit
+                            changed.append(c)
+                        break
+                else:
                     return False, changed
-                if cv == 1:
-                    c = last[v]
+        # Position masks for values confined to 2 or 3 cells.
+        cand = count2 | count3
+        if cand:
+            pos = {}
+            for idx in range(n):
+                d = dm[unit[idx]] & cand
+                if d:
+                    bit_i = 1 << idx
+                    for v in BITS[d]:
+                        pos[v] = pos.get(v, 0) | bit_i
+            for v in BITS[cand]:
+                pm = pos.get(v, 0)
+                if pm == 0:
+                    return False, changed
+                if POP[pm] == 1:
+                    c = unit[LOW[pm]]
                     bit = 1 << v
-                    dc = dm[c]
-                    if dc != bit:
-                        if not dc & bit:
-                            return False, changed
+                    if dm[c] != bit:
                         dm[c] = bit
                         changed.append(c)
-            # Hidden pairs / triples: values confined to few cells.
+            # Hidden pairs: two values sharing the same 2 cells.
             conf = {}
-            for v in range(1, n + 1):
+            for v in BITS[count2]:
                 pm = pos[v]
-                pc = POP[pm]
-                if pc == 2:
+                if POP[pm] == 2:
                     e = conf.get(pm)
                     if e is None:
                         conf[pm] = [v]
@@ -204,45 +224,74 @@ def _solve(n, givens, ineqs, cap=1):
                                 return False, changed
                             dm[c] = nd
                             changed.append(c)
-            # Naked pairs and triples among cells with 2..3 candidates.
-            small = []
-            for c in unit:
-                pc = POP[dm[c]]
-                if pc == 2 or pc == 3:
-                    small.append(c)
-            if len(small) >= 2:
-                paircount = {}
-                for c in small:
-                    d = dm[c]
-                    if POP[d] == 2:
-                        paircount[d] = paircount.get(d, 0) + 1
-                subsets = []
-                for mask, k in paircount.items():
-                    if k > 2:
-                        return False, changed
-                    if k == 2:
-                        subsets.append(mask)
-                if len(small) >= 3:
-                    ls = len(small)
-                    for i in range(ls):
-                        di = dm[small[i]]
-                        for j in range(i + 1, ls):
-                            dij = di | dm[small[j]]
-                            if POP[dij] > 3:
-                                continue
-                            for l in range(j + 1, ls):
-                                u = dij | dm[small[l]]
-                                if POP[u] == 3 and u not in subsets:
-                                    subsets.append(u)
-                for mask in subsets:
-                    for c in unit:
-                        dc = dm[c]
-                        if dc & mask and dc & ~mask:
-                            nd = dc & ~mask
-                            if nd == 0:
-                                return False, changed
-                            dm[c] = nd
-                            changed.append(c)
+            # Hidden triples: three values whose cells union to 3.
+            cvals = BITS[cand]
+            if len(cvals) >= 3:
+                lc = len(cvals)
+                for i in range(lc):
+                    vi = cvals[i]
+                    pi = pos[vi]
+                    for j in range(i + 1, lc):
+                        vj = cvals[j]
+                        pij = pi | pos[vj]
+                        if POP[pij] > 3:
+                            continue
+                        for l in range(j + 1, lc):
+                            vl = cvals[l]
+                            u = pij | pos[vl]
+                            if POP[u] == 3:
+                                keep = (1 << vi) | (1 << vj) | (1 << vl)
+                                mm = u
+                                while mm:
+                                    b = mm & -mm
+                                    mm ^= b
+                                    c = unit[b.bit_length() - 1]
+                                    dc = dm[c]
+                                    nd = dc & keep
+                                    if nd != dc:
+                                        if nd == 0:
+                                            return False, changed
+                                        dm[c] = nd
+                                        changed.append(c)
+        # Naked pairs and triples among cells with 2..3 candidates.
+        small = []
+        for c in unit:
+            d = dm[c]
+            pc = POP[d]
+            if pc == 2 or pc == 3:
+                small.append(d)
+        if len(small) >= 2:
+            paircount = {}
+            for d in small:
+                if POP[d] == 2:
+                    paircount[d] = paircount.get(d, 0) + 1
+            subsets = []
+            for mask, k in paircount.items():
+                if k > 2:
+                    return False, changed
+                if k == 2:
+                    subsets.append(mask)
+            if len(small) >= 3:
+                ls = len(small)
+                for i in range(ls):
+                    di = small[i]
+                    for j in range(i + 1, ls):
+                        dij = di | small[j]
+                        if POP[dij] > 3:
+                            continue
+                        for l in range(j + 1, ls):
+                            u = dij | small[l]
+                            if POP[u] == 3 and u not in subsets:
+                                subsets.append(u)
+            for mask in subsets:
+                for c in unit:
+                    dc = dm[c]
+                    if dc & mask and dc & ~mask:
+                        nd = dc & ~mask
+                        if nd == 0:
+                            return False, changed
+                        dm[c] = nd
+                        changed.append(c)
         return True, changed
 
     def dirty_units(cells, cell_units=cell_units):
@@ -258,37 +307,70 @@ def _solve(n, givens, ineqs, cap=1):
                 out.append(u2)
         return out
 
-    def full_prop(dm, seed):
+    def full_prop(dm, seed, units=units, cell_units=cell_units):
         changed = basic_prop(dm, seed)
         if changed is None:
             return False
-        dirty = dirty_units(seed + changed)
-        while dirty:
-            ok, uchanged = unit_prop(dm, dirty)
+        uq = dirty_units(seed + changed)
+        inq = bytearray(nunits)
+        for u in uq:
+            inq[u] = 1
+        head = 0
+        while head < len(uq):
+            u = uq[head]
+            head += 1
+            inq[u] = 0
+            ok, uchanged = scan_unit(dm, units[u])
             if not ok:
                 return False
-            if not uchanged:
-                return True
-            bchanged = basic_prop(dm, uchanged)
-            if bchanged is None:
-                return False
-            dirty = dirty_units(uchanged + bchanged)
+            if uchanged:
+                bchanged = basic_prop(dm, uchanged)
+                if bchanged is None:
+                    return False
+                for c in uchanged:
+                    u1, u2 = cell_units[c]
+                    if not inq[u1]:
+                        inq[u1] = 1
+                        uq.append(u1)
+                    if not inq[u2]:
+                        inq[u2] = 1
+                        uq.append(u2)
+                for c in bchanged:
+                    u1, u2 = cell_units[c]
+                    if not inq[u1]:
+                        inq[u1] = 1
+                        uq.append(u1)
+                    if not inq[u2]:
+                        inq[u2] = 1
+                        uq.append(u2)
         return True
 
-    def search(dm, out, budget, POP=POP, BITS=BITS, peers=peers, deg=deg):
+    def search(dm, out, budget, POP=POP, BITS=BITS, peers=peers, gt=gt, lt=lt):
         if budget is not None:
             budget[0] -= 1
             if budget[0] < 0:
                 raise _Budget()
         best = -1
         bestpc = 99
-        bestdeg = -1
+        bestscore = -1.0
         for c in range(m):
             pc = POP[dm[c]]
-            if pc > 1 and (pc < bestpc or (pc == bestpc and deg[c] > bestdeg)):
-                best = c
-                bestpc = pc
-                bestdeg = deg[c]
+            if pc > 1 and pc <= bestpc:
+                dd = 0
+                for p in peers[c]:
+                    if POP[dm[p]] > 1:
+                        dd += 1
+                for p in gt[c]:
+                    if POP[dm[p]] > 1:
+                        dd += 1
+                for p in lt[c]:
+                    if POP[dm[p]] > 1:
+                        dd += 1
+                score = dd / pc
+                if pc < bestpc or score > bestscore:
+                    best = c
+                    bestpc = pc
+                    bestscore = score
         if best < 0:
             out.append([LOW[dm[c]] for c in range(m)])
             return len(out) >= cap

@@ -21,8 +21,11 @@ fallback for local hand-runs.
 - Queue-driven propagation: a singleton value leaves its row and column;
   each inequality `a < b` trims `a` below `b`'s largest candidate and `b`
   above `a`'s smallest, propagated through empty cells to a fixpoint.
-- Row/column deductions: hidden singles and naked pairs.
-- Branching on the cell with the fewest candidates (MRV, degree tie-break).
+- Row/column deductions: hidden singles, hidden pairs/triples and naked
+  pairs/triples, applied on dirty units through a worklist.
+- Branching on the cell with the fewest candidates (MRV), tie-broken by
+  dynamic degree (open neighbours per candidate), with least-constraining
+  value order for cells with more than two candidates.
 - If plain search exceeds a node budget, root probing (singleton consistency)
   prunes candidate values that lead to a contradiction, then search resumes.
 
